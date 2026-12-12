@@ -13,6 +13,7 @@ import hashlib
 import random
 import re
 import time
+from urllib.parse import urljoin
 
 import pandas as pd
 import requests
@@ -25,21 +26,64 @@ session = requests.Session()
 session.headers.update({"User-Agent": "Mozilla/5.0 (educational research scraper)"})
 
 
+def _parse_challenge(challenge_html: str) -> tuple[str, str]:
+    """Pull (nonce, target_prefix) out of the challenge page.
+
+    ufcstats has shipped two spellings of the target; accept both so a cosmetic
+    change to their script doesn't silently break the weekly scrape:
+      * literal   -> target="00";              (current, since ~Nov 2026)
+      * computed  -> target=new Array(2+1)...  (older: N+1 joined on "0" = N zeros)
+    """
+    m = re.search(r'nonce="([0-9a-f]+)"', challenge_html)
+    if not m:
+        raise RuntimeError(
+            "PoW challenge page has no recognisable nonce — ufcstats.com likely "
+            "changed its anti-bot markup; _parse_challenge needs updating."
+        )
+    nonce = m.group(1)
+
+    m = re.search(r'target\s*=\s*"(0+)"', challenge_html)
+    if m:
+        return nonce, m.group(1)
+
+    m = re.search(r'target\s*=\s*new Array\((\d+)\+1\)', challenge_html)
+    if m:
+        return nonce, "0" * int(m.group(1))
+
+    raise RuntimeError(
+        "PoW challenge page has a nonce but no recognisable difficulty target — "
+        "ufcstats.com changed its anti-bot markup; _parse_challenge needs updating."
+    )
+
+
 def _solve_pow(challenge_html: str) -> None:
-    """Solve the SHA-256 proof-of-work and POST it so the session gets the access cookie."""
-    nonce = re.search(r'nonce="([0-9a-f]+)"', challenge_html).group(1)
-    zeros = int(re.search(r'target=new Array\((\d+)\+1\)', challenge_html).group(1))
-    target = "0" * zeros
+    """Solve the SHA-256 proof-of-work and POST it so the session gets the access cookie.
+
+    NOTE: the answer MUST be posted to the site's canonical origin (https + www).
+    requests downgrades a redirected POST to a GET, which silently drops the body
+    and leaves the session un-cookied — see config.yaml:scraping.base_url.
+    """
+    nonce, target = _parse_challenge(challenge_html)
     n = 0
     while not hashlib.sha256(f"{nonce}:{n}".encode()).hexdigest().startswith(target):
         n += 1
-    session.post(f"{BASE}/__c", data={"nonce": nonce, "n": n}, timeout=30)
+    resp = session.post(
+        f"{BASE}/__c", data={"nonce": nonce, "n": n}, timeout=30, allow_redirects=False
+    )
+    if resp.is_redirect:
+        raise RuntimeError(
+            f"PoW answer POST was redirected ({resp.status_code} -> "
+            f"{resp.headers.get('Location')!r}); the answer body would be dropped. "
+            f"Point scraping.base_url at the canonical origin (currently {BASE!r})."
+        )
+    if not resp.ok:
+        raise RuntimeError(f"PoW answer POST rejected with HTTP {resp.status_code}")
 
 
 def _get_html(url: str, tries: int = 4) -> str:
     """Fetch rendered HTML, solving the PoW challenge if shown and retrying transient
-    network errors with exponential backoff."""
-    solved = False
+    network errors with exponential backoff. Accepts relative or absolute URLs."""
+    url = urljoin(BASE + "/", url)
     for attempt in range(tries):
         time.sleep(random.uniform(MIN_DELAY, MAX_DELAY))  # be polite
         try:
@@ -49,16 +93,28 @@ def _get_html(url: str, tries: int = 4) -> str:
                 raise
             time.sleep(2 ** attempt)
             continue
-        if "Checking your browser" in resp.text and not solved:
+        if "Checking your browser" in resp.text:
+            # Re-solve on every challenge, not just the first: the access cookie
+            # can expire part-way through a long scrape.
             _solve_pow(resp.text)  # get the access cookie…
-            solved = True
             continue               # …and refetch, now cookied
         return resp.text
-    raise RuntimeError(f"failed to fetch after {tries} tries: {url}")
+    # Never hand a challenge/interstitial page back to the parsers: they would
+    # quietly yield zero rows and the weekly update would look like "no new
+    # fights" instead of failing loudly.
+    raise RuntimeError(
+        f"failed to get past the anti-bot challenge after {tries} tries: {url}"
+    )
 
 
 def get_soup(url: str, use_cache: bool = True) -> BeautifulSoup:
-    """Return parsed HTML for a URL, caching the raw HTML on disk for fast, polite reruns."""
+    """Return parsed HTML for a URL, caching the raw HTML on disk for fast, polite reruns.
+
+    `url` may be relative: ufcstats serves site-relative hrefs (e.g.
+    "/event-details/abc123"), so resolve against BASE here — the one chokepoint
+    every fetch passes through — which also keeps cache keys consistent.
+    """
+    url = urljoin(BASE + "/", url)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cache_file = CACHE_DIR / (re.sub(r"[^a-z0-9]+", "_", url.lower()).strip("_")[-120:] + ".html")
     if use_cache and cache_file.exists():
@@ -113,10 +169,49 @@ def parse_event(url: str, use_cache: bool = True):
             date = t.split("Date:", 1)[1].strip()
         elif t.startswith("Location:"):
             location = t.split("Location:", 1)[1].strip()
-    fight_urls = [r.get("data-link")
-                  for r in soup.select("tr.b-fight-details__table-row[data-link]")]
+    # Fight-row link attribute: "data-href" today, "data-link" on the older
+    # markup; fall back to the row's own fight-details anchor. Tolerating all
+    # three means a rename can't silently yield an event with zero fights.
+    fight_urls = []
+    for r in soup.select("tr.b-fight-details__table-row"):
+        href = r.get("data-href") or r.get("data-link") or ""
+        if "fight-details" not in href:
+            a = r.select_one('a[href*="fight-details"]')
+            href = (a.get("href") or "") if a else ""
+        if "fight-details" in href and href not in fight_urls:
+            fight_urls.append(href)
+    if not fight_urls:
+        raise RuntimeError(
+            f"no fight links found on event page {url} — ufcstats markup likely "
+            "changed again (checked data-href, data-link and inline anchors)."
+        )
     event = {"event_id": url_id(url), "name": name, "date": date, "location": location}
     return event, fight_urls
+
+
+def _full_fight_stat_cells(soup):
+    """(totals_cells, sig_strike_cells) for the whole-fight stat tables, or (None, None).
+
+    ufcstats dropped the `b-fight-details__table` class from these two tables
+    (it now sits on the per-round `js-fight-table` breakdowns instead), so match
+    on shape rather than class: a whole-fight row is one whose first cell holds
+    BOTH fighters' names — totals has 10 columns, significant strikes has 9.
+    Column order within each table is unchanged.
+    """
+    totals = sig = None
+    for table in soup.select("table"):
+        rows = table.select("tbody tr")
+        if not rows:
+            continue
+        cells = rows[0].select("td")
+        # first cell lists both fighters -> this is a whole-fight summary row
+        if len(cells) < 9 or len(cells[0].select("p")) < 2:
+            continue
+        if len(cells) >= 10:
+            totals = totals or cells
+        else:
+            sig = sig or cells
+    return totals, sig
 
 
 def parse_fight(url: str, event_id: str, use_cache: bool = True):
@@ -155,10 +250,13 @@ def parse_fight(url: str, event_id: str, use_cache: bool = True):
 
     # per-fighter stat tables (full-fight totals = row 0)
     stat_rows = []
-    tables = soup.select("table.b-fight-details__table")
-    if len(tables) >= 2:
-        tot = tables[0].select("tbody tr")[0].select("td")
-        sig = tables[1].select("tbody tr")[0].select("td")
+    tot, sig = _full_fight_stat_cells(soup)
+    # A handful of real fights (~0.2% of the archive) genuinely carry no stat
+    # tables, so missing stats is tolerated here exactly as before rather than
+    # raising — dropping the fight would lose a real result. An event whose
+    # fights ALL come back statless is the suspicious case, and update_raw_data
+    # flags that instead.
+    if tot is not None and sig is not None:
         for i, f in enumerate(fighters):
             sig_l, sig_a = split_landed_attempted(_cell(tot, 2, i))
             tot_l, tot_a = split_landed_attempted(_cell(tot, 4, i))
@@ -268,6 +366,14 @@ def update_raw_data(max_events: int | None = None) -> dict:
                 stats.extend(stat_rows)
             except Exception as e:  # noqa: BLE001
                 skipped.append((f_url, f"fight parse: {e}"))
+
+        # Canary: a completed card always publishes stat tables for at least one
+        # bout. Zero stats across a whole event means the stats markup moved
+        # again (see _full_fight_stat_cells) — record it rather than quietly
+        # committing an event with no fight statistics.
+        if fights and not stats:
+            skipped.append((ev_url, "event yielded fights but ZERO stat rows — "
+                                    "ufcstats stats markup may have changed"))
 
         # Commit the event atomically, but only once it has >=1 completed fight.
         if fights:

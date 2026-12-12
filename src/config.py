@@ -49,7 +49,7 @@ FINISH_MODEL_PATH = MODELS_DIR / "finish_method.joblib"
 METRICS_HISTORY_CSV = MODELS_DIR / "metrics_history.csv"
 
 # ── Scraping ─────────────────────────────────────────────────────
-BASE = _cfg("scraping", "base_url", "http://ufcstats.com")
+BASE = _cfg("scraping", "base_url", "https://www.ufcstats.com")
 MIN_DELAY = _cfg("scraping", "min_delay", 1.0)  # polite pause between live requests (seconds)
 MAX_DELAY = _cfg("scraping", "max_delay", 2.0)
 

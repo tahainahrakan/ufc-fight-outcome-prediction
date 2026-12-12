@@ -5,7 +5,9 @@
 # this file at import time. Missing keys fall back to the defaults in src/config.py.
 
 scraping:
-  base_url: http://ufcstats.com
+  # https + www is the canonical origin: the site 301s to it, and requests
+  # downgrades a redirected POST to a GET, dropping the proof-of-work answer.
+  base_url: https://www.ufcstats.com
   min_delay: 1.0          # polite pause between live requests, seconds (low end)
   max_delay: 2.0          # ...and the high end; each request waits a random point between
 
